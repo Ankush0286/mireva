@@ -103,7 +103,7 @@ jobs:
       # ----- GATEWAY & FRONTEND (Caddy + Vite SPA) -----
       - name: Extract Metadata (Caddy/Frontend)
         id: meta-gateway
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.GATEWAY_IMAGE }}
           tags: |
@@ -125,7 +125,7 @@ jobs:
       # ----- BACKEND (FastAPI + Playwright Chromium) -----
       - name: Extract Metadata (Backend)
         id: meta-backend
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
           tags: |
@@ -147,7 +147,7 @@ jobs:
       # ----- BROWSER BRIDGE (Go CDP Server) -----
       - name: Extract Metadata (Browser Bridge)
         id: meta-bridge
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.BRIDGE_IMAGE }}
           tags: |
