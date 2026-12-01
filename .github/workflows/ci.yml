@@ -170,7 +170,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Test Backend Docker Build (No Push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -179,7 +179,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=backend
 
       - name: Test Frontend Docker Build (No Push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./frontend
           file: ./frontend/Dockerfile
@@ -188,7 +188,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=frontend
 
       - name: Test Browser Bridge Docker Build (No Push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./services/browser-bridge
           file: ./services/browser-bridge/Dockerfile
