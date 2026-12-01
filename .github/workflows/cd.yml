@@ -112,7 +112,7 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build & Push Gateway Container
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./frontend
           file: ./frontend/Dockerfile
@@ -134,7 +134,7 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build & Push Backend Container
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -156,7 +156,7 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build & Push Browser Bridge Container
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./services/browser-bridge
           file: ./services/browser-bridge/Dockerfile
