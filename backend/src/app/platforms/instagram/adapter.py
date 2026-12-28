@@ -1,6 +1,8 @@
 import asyncio
+import json
 import logging
 import uuid
+from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.async_api import (
@@ -13,7 +15,8 @@ from playwright.async_api import (
 from app.core.security import decrypt_token
 from app.modules.accounts.models import ConnectedAccount
 from app.platforms.base import BasePlatformAdapter, PublishResult, ScrapedPost
-from app.platforms.browser.driver import create_stealth_context
+from app.platforms.browser.action_recipe import ActionRecipeRunner
+from app.platforms.browser.driver import create_stealth_context, get_profile_lock
 from app.platforms.browser.human_behavior import (
     human_scroll,
     human_type,
@@ -49,33 +52,42 @@ class InstagramAdapter(BasePlatformAdapter):
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._profile_lock: asyncio.Lock | None = None
 
     async def _get_or_create_page(self) -> Page:
-        """Initializes stealth browser context and returns active page."""
+        """Initializes stealth browser context (serialized per profile) and returns active page."""
         if self._page and not self._page.is_closed():
             return self._page
-
-        if not self._playwright:
-            self._playwright = await async_playwright().start()
 
         session_dir = self.session_manager.get_account_session_dir(self.account.id)
         storage_state_path = self.session_manager.get_storage_state_path(self.account.id)
 
-        self._context = await create_stealth_context(
-            playwright=self._playwright,
-            user_data_dir=session_dir,
-            headless=self.headless,
-            storage_state_path=storage_state_path if storage_state_path.exists() else None,
-        )
+        if self._profile_lock is None:
+            lock = get_profile_lock(session_dir)
+            await lock.acquire()
+            self._profile_lock = lock
 
-        self._page = (
-            self._context.pages[0] if self._context.pages else await self._context.new_page()
-        )
-        return self._page
+        try:
+            if not self._playwright:
+                self._playwright = await async_playwright().start()
+
+            self._context = await create_stealth_context(
+                playwright=self._playwright,
+                user_data_dir=session_dir,
+                headless=self.headless,
+                storage_state_path=storage_state_path if storage_state_path.exists() else None,
+            )
+
+            self._page = (
+                self._context.pages[0] if self._context.pages else await self._context.new_page()
+            )
+            return self._page
+        except BaseException:
+            await self.close()
+            raise
 
     async def _dismiss_popups(self, page: Page) -> None:
         """Dismisses common Instagram cookie banners and notification popups."""
-        # 1. Cookie Banners
         try:
             cookie_btn = page.locator(selectors.COOKIE_ALLOW_BUTTON).first
             if await cookie_btn.is_visible():
@@ -84,7 +96,6 @@ class InstagramAdapter(BasePlatformAdapter):
         except Exception:
             pass
 
-        # 2. 'Not Now' / 'Save Info' popups
         for text in selectors.POPUP_NOT_NOW_BUTTONS:
             try:
                 not_now_btn = page.get_by_role("button", name=text, exact=True).first
@@ -94,6 +105,36 @@ class InstagramAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
+    async def _has_session_cookie(self) -> bool:
+        """Checks whether the active browser context holds an Instagram sessionid cookie."""
+        if not self._context:
+            return False
+        try:
+            cookies = await self._context.cookies("https://www.instagram.com")
+            return any(c.get("name") == "sessionid" and bool(c.get("value")) for c in cookies)
+        except Exception:
+            return False
+
+    async def _is_logged_in_shell_visible(self, page: Page, timeout_ms: int = 8000) -> bool:
+        """Waits for authenticated Instagram navigation shell indicators."""
+        nav_indicator = page.locator(selectors.NAV_LOGGED_IN_INDICATORS).first
+        try:
+            await nav_indicator.wait_for(state="visible", timeout=timeout_ms)
+            return True
+        except Exception:
+            return False
+
+    async def _save_auth_debug_screenshot(self, page: Page) -> Path | None:
+        """Captures a diagnostic screenshot when login verification fails."""
+        try:
+            logs_dir = Path("storage/logs").resolve()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = logs_dir / f"ig_auth_debug_{self.account.handle}.png"
+            await page.screenshot(path=str(shot_path))
+            return shot_path
+        except Exception:
+            return None
+
     async def authenticate(self) -> bool:
         """
         Verifies active login session or performs automated login using encrypted credentials.
@@ -102,13 +143,14 @@ class InstagramAdapter(BasePlatformAdapter):
         page = await self._get_or_create_page()
         logger.info("Checking Instagram session for @%s...", self.account.handle)
 
-        # 1. First check if already logged in via stored session cookies
+        # 1. Check if already logged in via stored session cookies / profile
         await page.goto("https://www.instagram.com/", wait_until="domcontentloaded")
         await random_delay(2.0, 3.0)
         await self._dismiss_popups(page)
 
-        create_btn = page.locator(selectors.NAV_CREATE_BUTTON).first
-        if await create_btn.is_visible():
+        if await self._is_logged_in_shell_visible(page, timeout_ms=8000) and (
+            await self._has_session_cookie()
+        ):
             logger.info(
                 "Account @%s already authenticated via persistent session.", self.account.handle
             )
@@ -116,19 +158,42 @@ class InstagramAdapter(BasePlatformAdapter):
                 await self.session_manager.save_session_state(self._context, self.account.id)
             return True
 
-        # 2. If not logged in, navigate directly to the dedicated login route
+        # 2. Navigate directly to the dedicated login route
         logger.info("Navigating to Instagram login route for @%s...", self.account.handle)
         await page.goto("https://www.instagram.com/accounts/login/", wait_until="domcontentloaded")
         await random_delay(2.0, 3.5)
         await self._dismiss_popups(page)
 
+        # If Instagram redirected away from /accounts/login (not to a challenge/suspension),
+        # the stored session cookies are already authenticated.
+        current_url = page.url.lower()
+        if (
+            "/accounts/login" not in current_url
+            and "challenge" not in current_url
+            and "suspended" not in current_url
+            and await self._has_session_cookie()
+        ):
+            logger.info(
+                "Account @%s redirected out of /accounts/login to %s with active sessionid.",
+                self.account.handle,
+                page.url,
+            )
+            if self._context:
+                await self.session_manager.save_session_state(self._context, self.account.id)
+            return True
+
         username_input = page.locator(selectors.LOGIN_USERNAME_INPUT).first
         try:
             await username_input.wait_for(state="visible", timeout=12000)
         except Exception:
+            shot = await self._save_auth_debug_screenshot(page)
             logger.warning(
-                "Instagram login form not visible for @%s after direct navigation.",
+                "Instagram login form not visible for @%s after direct navigation "
+                "(url=%s, has_sessionid=%s, screenshot=%s).",
                 self.account.handle,
+                page.url,
+                await self._has_session_cookie(),
+                shot,
             )
             return False
 
@@ -137,7 +202,7 @@ class InstagramAdapter(BasePlatformAdapter):
         if not password:
             logger.error(
                 "No password credentials found in vault for @%s. "
-                "Please configure the account with a password in the Accounts tab.",
+                "Please log in via the Accounts Sync Session studio or save a password.",
                 self.account.handle,
             )
             return False
@@ -156,7 +221,7 @@ class InstagramAdapter(BasePlatformAdapter):
 
         # 5. Wait for successful post-login navigation
         try:
-            await page.locator(selectors.NAV_CREATE_BUTTON).first.wait_for(
+            await page.locator(selectors.NAV_LOGGED_IN_INDICATORS).first.wait_for(
                 state="visible", timeout=30000
             )
             await self._dismiss_popups(page)
@@ -165,7 +230,14 @@ class InstagramAdapter(BasePlatformAdapter):
             logger.info("Instagram login successful for @%s", self.account.handle)
             return True
         except Exception as exc:
-            logger.error("Login verification timed out for @%s: %s", self.account.handle, exc)
+            shot = await self._save_auth_debug_screenshot(page)
+            logger.error(
+                "Login verification timed out for @%s (url=%s, screenshot=%s): %s",
+                self.account.handle,
+                page.url,
+                shot,
+                exc,
+            )
             return False
 
     async def publish_post(
@@ -285,11 +357,6 @@ class InstagramAdapter(BasePlatformAdapter):
         message_text: str,
     ) -> str:
         """Sends a private direct message to an Instagram user using recorded recipe or native fallback."""
-        import json
-        from pathlib import Path
-
-        from app.platforms.browser.action_recipe import ActionRecipeRunner
-
         clean_handle = recipient_handle.lstrip("@").strip()
         page = await self._get_or_create_page()
         is_authenticated = await self.authenticate()
@@ -422,19 +489,26 @@ class InstagramAdapter(BasePlatformAdapter):
         return collected_posts[:limit]
 
     async def close(self) -> None:
-        """Closes browser context and stops Playwright engine."""
-        if self._context:
-            try:
-                await self._context.close()
-            except Exception:
-                pass
-            self._context = None
-            self._page = None
+        """Closes browser context, stops Playwright engine, and releases profile lock."""
+        try:
+            if self._context:
+                try:
+                    await self._context.close()
+                except Exception:
+                    pass
+                self._context = None
+                self._page = None
 
-        if self._playwright:
-            try:
-                await self._playwright.stop()
-            except Exception:
-                pass
-            self._playwright = None
+            if self._playwright:
+                try:
+                    await self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
+        finally:
+            if self._profile_lock is not None:
+                lock = self._profile_lock
+                self._profile_lock = None
+                if lock.locked():
+                    lock.release()
         logger.debug("Closed Instagram browser resources for @%s", self.account.handle)

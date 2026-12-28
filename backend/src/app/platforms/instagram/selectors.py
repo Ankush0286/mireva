@@ -16,12 +16,21 @@ COOKIE_ALLOW_BUTTON = (
 )
 POPUP_NOT_NOW_BUTTONS = ["Not Now", "Not now", "Cancel", "Save info", "Save Info"]
 
-# Login Form
+# Login Form (supports both classic and Meta Accounts Center web forms)
 LOGIN_USERNAME_INPUT = (
-    'input[name="username"], input[aria-label="Phone number, username, or email"]'
+    'input[name="username"], '
+    'input[name="email"], '
+    'input[aria-label="Phone number, username, or email"], '
+    'input[aria-label*="username" i], '
+    'input[aria-label*="email" i]'
 )
-LOGIN_PASSWORD_INPUT = 'input[name="password"], input[aria-label="Password"]'
-LOGIN_SUBMIT_BUTTON = 'button[type="submit"]'
+LOGIN_PASSWORD_INPUT = (
+    'input[name="password"], '
+    'input[name="pass"], '
+    'input[aria-label="Password"], '
+    'input[type="password"]'
+)
+LOGIN_SUBMIT_BUTTON = 'button[type="submit"], div[role="button"]:has-text("Log in")'
 
 # Navigation Bar
 NAV_CREATE_BUTTON = (
@@ -31,9 +40,18 @@ NAV_CREATE_BUTTON = (
     '[aria-label="Create"], '
     'span:text-is("Create")'
 )
-NAV_DIRECT_MESSAGES = 'svg[aria-label="Direct"], svg[aria-label="Messenger"]'
-NAV_SEARCH_BUTTON = 'svg[aria-label="Search"]'
+NAV_DIRECT_MESSAGES = 'svg[aria-label="Direct"], svg[aria-label="Messenger"], a[href*="/direct/"]'
+NAV_SEARCH_BUTTON = 'svg[aria-label="Search"], [aria-label="Search"]'
+NAV_HOME_BUTTON = 'svg[aria-label="Home"], [aria-label="Home"]'
 NAV_PROFILE_LINK = 'a[href*="/direct/"], a[role="link"]:has(img[alt*="profile picture"])'
+
+# Combined selector verifying an authenticated Instagram web shell is rendered
+NAV_LOGGED_IN_INDICATORS = (
+    f"{NAV_CREATE_BUTTON}, "
+    f"{NAV_DIRECT_MESSAGES}, "
+    f"{NAV_SEARCH_BUTTON}, "
+    f"{NAV_HOME_BUTTON}"
+)
 
 # Post Creation Modal Flow
 CREATE_POST_SUBMENU_ITEM = (

@@ -1,6 +1,9 @@
+import asyncio
+import json
 import logging
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from playwright.async_api import (
     BrowserContext,
@@ -9,6 +12,11 @@ from playwright.async_api import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Per-event-loop lock table preventing concurrent Chromium launches on the same profile dir
+_loop_profile_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
 
 # Modern Chrome desktop user-agent
 DEFAULT_USER_AGENT = (
@@ -71,6 +79,22 @@ STEALTH_INIT_SCRIPT = """
 """
 
 
+def get_profile_lock(user_data_dir: Path | str) -> asyncio.Lock:
+    """
+    Returns an asyncio.Lock scoped to the current event loop and Chromium profile path.
+    Serializes browser sessions per account so workers and Copilot tools do not collide
+    with Chromium exit code 21 (RESULT_CODE_PROFILE_IN_USE).
+    """
+    loop = asyncio.get_running_loop()
+    locks = _loop_profile_locks.setdefault(loop, {})
+    key = str(Path(user_data_dir).resolve()).lower()
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
+
+
 def _clean_stale_profile_locks(user_data_path: Path) -> None:
     """
     Removes orphaned Chromium singleton lock files left by abruptly closed
@@ -107,8 +131,6 @@ async def create_stealth_context(
     Creates a persistent Chrome browser context hardened against bot detection.
     Persists cookies, indexedDB, and local storage inside user_data_dir.
     """
-    import json
-
     user_data_path = Path(user_data_dir).resolve()
     user_data_path.mkdir(parents=True, exist_ok=True)
 

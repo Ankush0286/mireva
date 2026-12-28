@@ -17,7 +17,7 @@ from pydantic_ai import Agent, RunContext
 from app.agent.llm import resolve_model
 from app.core.logging import get_logger
 from app.modules.accounts.models import ConnectedAccount
-from app.platforms.browser.driver import create_stealth_context
+from app.platforms.browser.driver import create_stealth_context, get_profile_lock
 from app.platforms.browser.session_manager import BrowserSessionManager
 
 logger = get_logger(__name__)
@@ -270,10 +270,11 @@ async def run_browser_agent_task(
 ) -> str:
     """
     Core lifecycle orchestrator:
-    1. Launches stealth Chromium using the account's isolated session profile & cookies.
-    2. Navigates to the initial starting URL.
-    3. Runs the Pydantic AI Browser Sub-Agent loop with DOM distillation.
-    4. Dumps updated session cookies and shuts down browser resources cleanly.
+    1. Acquires per-profile lock to prevent Chromium exit code 21 collisions.
+    2. Launches stealth Chromium using the account's isolated session profile & cookies.
+    3. Navigates to the initial starting URL.
+    4. Runs the Pydantic AI Browser Sub-Agent loop with DOM distillation.
+    5. Dumps updated session cookies and shuts down browser resources cleanly.
     """
     session_mgr = BrowserSessionManager()
     user_data_dir = session_mgr.get_account_session_dir(account.id)
@@ -293,7 +294,7 @@ async def run_browser_agent_task(
         task_prompt[:80],
     )
 
-    async with async_playwright() as playwright:
+    async with get_profile_lock(user_data_dir), async_playwright() as playwright:
         context = await create_stealth_context(
             playwright=playwright,
             user_data_dir=user_data_dir,

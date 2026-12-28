@@ -35,34 +35,46 @@ async def run_watcher_worker(db: AsyncSession | None = None) -> int:
         if not watched_handles:
             return 0
 
-        all_accounts = await account_service.list_accounts(active_only=True)
+        # Snapshot IDs so a rollback on one handle cannot expire subsequent loop objects
+        handle_ids = [h.id for h in watched_handles]
         now = datetime.now(UTC)
 
-        for handle in watched_handles:
+        for handle_id in handle_ids:
+            handle = await trigger_service.get_watched_handle_by_id(handle_id)
+            if not handle or not handle.is_active:
+                continue
+
+            # Capture plain Python values before any async IO / rollback
+            handle_name = handle.handle
+            handle_platform = handle.platform
+            scrape_freq = handle.scrape_frequency_minutes
+            last_scraped_raw = handle.last_scraped_at
+
             # Check scraping frequency interval
-            if handle.last_scraped_at:
+            if last_scraped_raw:
                 last_scraped = (
-                    handle.last_scraped_at.replace(tzinfo=UTC)
-                    if handle.last_scraped_at.tzinfo is None
-                    else handle.last_scraped_at
+                    last_scraped_raw.replace(tzinfo=UTC)
+                    if last_scraped_raw.tzinfo is None
+                    else last_scraped_raw
                 )
                 jitter = random.randint(-10, 25)
-                effective_frequency = max(30, handle.scrape_frequency_minutes + jitter)
+                effective_frequency = max(30, scrape_freq + jitter)
                 cutoff = last_scraped + timedelta(minutes=effective_frequency)
                 if now < cutoff:
                     continue
 
-            # Find active account to act as scraper
+            # Find active account to act as scraper (queried fresh after any prior rollback)
+            all_accounts = await account_service.list_accounts(active_only=True)
             scraper_accounts = [
                 acc
                 for acc in all_accounts
-                if acc.platform == handle.platform and acc.status.value == "active"
+                if acc.platform == handle_platform and acc.status.value == "active"
             ]
             if not scraper_accounts:
                 logger.debug(
                     "No active account available to scrape %s for @%s",
-                    handle.platform.value,
-                    handle.handle,
+                    handle_platform.value,
+                    handle_name,
                 )
                 continue
 
@@ -70,10 +82,10 @@ async def run_watcher_worker(db: AsyncSession | None = None) -> int:
 
             try:
                 adapter = PlatformRegistry.get_adapter(scraper_account)
-                logger.info("Watcher: Scraping @%s on %s...", handle.handle, handle.platform.value)
+                logger.info("Watcher: Scraping @%s on %s...", handle_name, handle_platform.value)
 
                 try:
-                    scraped_posts = await adapter.scrape_feed(handle.handle, limit=10)
+                    scraped_posts = await adapter.scrape_feed(handle_name, limit=10)
                 finally:
                     await adapter.close()
 
@@ -81,12 +93,12 @@ async def run_watcher_worker(db: AsyncSession | None = None) -> int:
                 for post in scraped_posts:
                     matches = await trigger_service.evaluate_incoming_post(
                         EvaluateIncomingPostCommand(
-                            platform=handle.platform,
+                            platform=handle_platform,
                             platform_post_id=post.platform_post_id,
                             author_handle=post.author_handle,
                             post_content=post.content,
                             platform_post_url=post.platform_post_url,
-                            watched_handle_id=handle.id,
+                            watched_handle_id=handle_id,
                         )
                     )
                     for match in matches:
@@ -95,7 +107,7 @@ async def run_watcher_worker(db: AsyncSession | None = None) -> int:
                             LogActivityCommand(
                                 activity_type=ActivityType.TRIGGER_MATCHED,
                                 severity=ActivitySeverity.INFO,
-                                title=f"Opportunity detected from @{handle.handle}",
+                                title=f"Opportunity detected from @{handle_name}",
                                 description=f"Matched keywords: {', '.join(match.matched_keywords)}",
                                 entity_type="trigger_match",
                                 entity_id=match.id,
@@ -104,13 +116,15 @@ async def run_watcher_worker(db: AsyncSession | None = None) -> int:
                         )
 
                 # Update timestamp
-                handle.last_scraped_at = now
-                await session.commit()
+                refreshed_handle = await trigger_service.get_watched_handle_by_id(handle_id)
+                if refreshed_handle:
+                    refreshed_handle.last_scraped_at = now
+                    await session.commit()
 
             except Exception as exc:
                 # Crucial rollback prevents poisoning subsequent handles in asyncpg
                 await session.rollback()
-                logger.error("Watcher failed scraping @%s: %s", handle.handle, exc, exc_info=True)
+                logger.error("Watcher failed scraping @%s: %s", handle_name, exc, exc_info=True)
 
         return matches_created
 
